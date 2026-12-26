@@ -79,7 +79,7 @@
   .clock .date { font-size: 1.8rem; color: var(--phos); margin-left: 1ch; }
 
   /* ---- Two panes, tmux-split style ---- */
-  main { display: grid; grid-template-columns: 1.25fr 1fr; gap: 2.5vw; min-height: 0; }
+  main { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 2.5vw; min-height: 0; }
   .pane {
     position: relative;
     min-height: 0;
@@ -90,7 +90,11 @@
     flex-direction: column;
   }
   /* Safety net: anything that doesn't fit is clipped inside the box, never spills out */
-  #events, #sports { flex: 1; min-height: 0; overflow: hidden; }
+  #events, .view { flex: 1; min-height: 0; overflow: hidden; }
+  /* Right pane rotates between views; only one is shown at a time */
+  .view { display: flex; flex-direction: column; }
+  .view[hidden] { display: none; }
+  .view > div:last-child { flex: 1; min-height: 0; overflow: hidden; }
   .pane-title {
     position: absolute;
     top: -0.62em;
@@ -102,6 +106,9 @@
     letter-spacing: 0.06em;
   }
   .pane .prompt { margin-bottom: 0.4rem; }
+  .tab { color: var(--dim); margin-right: 1ch; }
+  .tab:last-child { margin-right: 0; }
+  .tab.inverse { color: var(--bg); }
   .line { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
   .day { color: var(--bright); margin-top: 0.45rem; }
@@ -115,11 +122,23 @@
   .team-name { color: var(--bright); text-transform: uppercase; letter-spacing: 0.05em; }
   .team-name .stale { color: var(--dim); text-transform: none; }
   .team .line { padding-left: 2ch; }
+  .stale { color: var(--dim); }
   .key { display: inline-block; width: 5ch; color: var(--dim); }
   .res { display: inline-block; width: 3ch; text-align: center; margin-right: 1ch; }
   .res.L { color: var(--dim); }
   .res.D { outline: 1px solid var(--phos); }
   .muted { color: var(--dim); }
+
+  .ratings { color: var(--bright); }
+  .perf { margin-right: 2ch; }
+  .perf .name { color: var(--dim); text-transform: uppercase; }
+  .diff { display: inline-block; width: 4ch; }
+
+  .tourney { color: var(--bright); }
+  .bracket { color: var(--bright); margin-top: 0.45rem; }
+  .bracket::before { content: "## "; color: var(--dim); }
+  .set { padding-left: 2ch; }
+  .round { display: inline-block; width: 5ch; color: var(--dim); }
 
   /* ---- Footer: function key + live prompt ---- */
   footer { display: flex; align-items: center; gap: 2ch; white-space: nowrap; }
@@ -169,9 +188,19 @@
       <div id="events"><div class="muted">loading...</div></div>
     </section>
     <section class="pane">
-      <span class="pane-title">Scores</span>
-      <div class="prompt">$ <span class="cmd">espn --teams</span></div>
-      <div id="sports"><div class="muted">loading...</div></div>
+      <span class="pane-title" id="tabs"></span>
+      <div class="view" data-title="Scores">
+        <div class="prompt">$ <span class="cmd">espn --teams</span></div>
+        <div id="sports"><div class="muted">loading...</div></div>
+      </div>
+      <div class="view" data-title="Lichess" hidden>
+        <div class="prompt">$ <span class="cmd">lichess --user <span id="lichess-user">...</span></span></div>
+        <div id="lichess"><div class="muted">loading...</div></div>
+      </div>
+      <div class="view" data-title="Smash" hidden>
+        <div class="prompt">$ <span class="cmd">startgg --latest</span></div>
+        <div id="smash"><div class="muted">loading...</div></div>
+      </div>
     </section>
   </main>
 
@@ -179,6 +208,7 @@
     <button class="btn" id="playpause" type="button">[P] play</button>
     <button class="btn" id="next" type="button">[N] next</button>
     <button class="btn" id="refresh" type="button">[F5] refresh</button>
+    <button class="btn" id="rotate" type="button">[&rarr;] pane</button>
     <span class="status" id="status"></span>
     <span class="prompt"><span class="host">pascal@homeserver</span>:~$ <span class="cursor">&#9608;</span></span>
   </footer>
@@ -187,6 +217,8 @@
 <script>
 const REFRESH_MS = 5 * 60 * 1000;
 const MAX_EVENTS = 5;
+const MAX_GAMES = 6;
+const ROTATE_MS = 20 * 1000;
 const fmtTime = new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit" });
 const fmtDay = new Intl.DateTimeFormat("en-GB", { weekday: "long", day: "numeric", month: "long" });
 const fmtShort = new Intl.DateTimeFormat("en-GB", { weekday: "short", day: "2-digit", month: "short" });
@@ -279,6 +311,98 @@ function renderSports(data) {
     block.append(name, lastLine(t.last), nextLine(t.next));
     box.append(block);
   }
+}
+
+/* ---------- Lichess ---------- */
+const signed = (n) => (n > 0 ? `+${n}` : String(n ?? ""));
+
+function ratingsLine(data) {
+  const line = el("div", "line ratings");
+  for (const r of data.ratings || []) {
+    const perf = el("span", "perf");
+    perf.append(el("span", "name", r.perf), document.createTextNode(` ${r.rating}${r.prov ? "?" : ""}`));
+    if (r.prog) perf.append(el("span", "muted", ` ${signed(r.prog)}`));
+    line.append(perf);
+  }
+  if (data.playing) line.append(el("span", "inverse now", "PLAYING"));
+  if (data.stale) line.append(el("span", "stale", " (stale)"));
+  return line;
+}
+
+function gameLine(g) {
+  const line = el("div", "line");
+  const res = el("span", "res " + g.outcome, g.outcome);
+  if (g.outcome === "W") res.classList.add("inverse");
+  line.append(res, el("span", "diff muted", signed(g.rating_diff)));
+  line.append(document.createTextNode(`${g.colour === "white" ? "w" : "b"} ${g.opponent} (${g.opp_rating ?? "?"})`));
+  line.append(el("span", "muted", `  ${g.speed}`));
+  return line;
+}
+
+function renderLichess(data) {
+  $("lichess-user").textContent = data.user;
+  const box = $("lichess");
+  box.replaceChildren(ratingsLine(data));
+  if (!(data.games || []).length) box.append(el("div", "muted", "-- no games --"));
+  for (const g of (data.games || []).slice(0, MAX_GAMES)) box.append(gameLine(g));
+}
+
+/* ---------- Smash ---------- */
+const ordinal = (n) => {
+  const s = ["th", "st", "nd", "rd"], v = n % 100;
+  return n + (s[(v - 20) % 10] || s[v] || s[0]);
+};
+// "Winners Quarter-Final" -> "WQF", "Losers Round 2" -> "LR2", "Grand Final Reset" -> "GF2"
+const shortRound = (r) => (r || "")
+  .replace("Grand Final Reset", "GF2").replace("Grand Final", "GF")
+  .replace("Winners ", "W").replace("Losers ", "L")
+  .replace("Quarter-Final", "QF").replace("Semi-Final", "SF").replace("Final", "F").replace("Round ", "R");
+
+function bracketLine(ev) {
+  const wins = ev.sets.filter((s) => s.outcome === "W").length;
+  const losses = ev.sets.filter((s) => s.outcome === "L").length;
+  const place = ev.placement ? `${ordinal(ev.placement)}/${ev.entrants}` : `?/${ev.entrants}`;
+  const line = el("div", "line bracket", `${place}  ${ev.name}`);
+  line.append(el("span", "muted", `  ${wins}-${losses}  seed ${ev.seed ?? "?"}`));
+  return line;
+}
+
+function setLine(s) {
+  const line = el("div", "line set");
+  line.append(el("span", "round", shortRound(s.round)));
+  const res = el("span", "res " + (s.outcome || ""), s.outcome || "?");
+  if (s.outcome === "W") res.classList.add("inverse");
+  const score = s.score_for != null ? `${s.score_for}-${s.score_against}  ` : "";
+  line.append(res, document.createTextNode(`${score}${s.opponent}`));
+  return line;
+}
+
+function renderSmash(data) {
+  const box = $("smash");
+  box.replaceChildren();
+  const t = data.latest;
+  if (!t) { box.append(el("div", "muted", "-- no results --")); return; }
+  const head = el("div", "line tourney");
+  head.append(el("span", "muted", `${fmtShort.format(new Date(t.start)).replace(",", "")}  `), document.createTextNode(t.tournament));
+  box.append(head);
+  // full set list for the main (biggest) event; side events get their summary line only
+  t.events.forEach((ev, i) => {
+    box.append(bracketLine(ev));
+    if (i === 0) ev.sets.forEach((s) => box.append(setLine(s)));
+  });
+}
+
+/* ---------- Rotating pane ---------- */
+const views = [...document.querySelectorAll(".view")];
+let activeView = 0;
+let rotateTimer = null;
+
+function showView(i) {
+  activeView = (i + views.length) % views.length;
+  views.forEach((v, j) => { v.hidden = j !== activeView; });
+  $("tabs").replaceChildren(...views.map((v, j) => el("span", "tab" + (j === activeView ? " inverse" : ""), v.dataset.title)));
+  clearInterval(rotateTimer); // a manual switch restarts the countdown
+  rotateTimer = setInterval(() => showView(activeView + 1), ROTATE_MS);
 }
 
 /* ---------- Music ---------- */
@@ -381,11 +505,11 @@ async function getJSON(url) {
   return res.json();
 }
 
-async function retryStaleSports() {
-  // asks the server to re-fetch from ESPN; the server rate-limits this, so calling it every cycle is fine
+async function retryStale(feed, render) {
+  // asks the server to re-fetch from the source; the server rate-limits this, so calling it every cycle is fine
   try {
-    const res = await fetch("/sports/refresh", { method: "POST" });
-    if (res.ok) renderSports(await res.json());
+    const res = await fetch(`/${feed}/refresh`, { method: "POST" });
+    if (res.ok) render(await res.json());
   } catch { /* keep showing the stale data */ }
 }
 
@@ -397,13 +521,20 @@ async function load() {
   status.className = "status";
   status.textContent = "fetching...";
 
-  const [events, sports] = await Promise.allSettled([getJSON(`/events?limit=${MAX_EVENTS}`), getJSON("/sports")]);
+  const [events, sports, lichess, smash] = await Promise.allSettled([
+    getJSON(`/events?limit=${MAX_EVENTS}`), getJSON("/sports"), getJSON("/lichess"), getJSON("/smash"),
+  ]);
   const failed = [];
   if (events.status === "fulfilled") renderEvents(events.value); else failed.push("calendar");
   if (sports.status === "fulfilled") {
     renderSports(sports.value);
-    if ((sports.value.teams || []).some((t) => t.stale)) retryStaleSports();
+    if ((sports.value.teams || []).some((t) => t.stale)) retryStale("sports", renderSports);
   } else failed.push("sports");
+  if (lichess.status === "fulfilled") {
+    renderLichess(lichess.value);
+    if (lichess.value.stale) retryStale("lichess", renderLichess);
+  } else failed.push("lichess");
+  if (smash.status === "fulfilled") renderSmash(smash.value); else failed.push("smash");
 
   loadPlaylist(); // no-op once tracks are loaded; retries each cycle if it failed
   status.textContent = failed.length ? `${failed.join(" + ")} unreachable` : "";
@@ -414,12 +545,15 @@ async function load() {
 $("refresh").addEventListener("click", load);
 $("playpause").addEventListener("click", togglePlay);
 $("next").addEventListener("click", playNext);
+$("rotate").addEventListener("click", () => showView(activeView + 1));
 // F5 is intercepted so it refetches data instead of reloading the page; also "R" and the remote's red key (403)
 document.addEventListener("keydown", (e) => {
   if (e.key === "F5") e.preventDefault();
   if (["F5", "r", "R", "ColorF0Red"].includes(e.key) || e.keyCode === 403) load();
   else if (e.key === "p" || e.key === "P") togglePlay();
   else if (e.key === "n" || e.key === "N") playNext();
+  else if (e.key === "ArrowRight") showView(activeView + 1);
+  else if (e.key === "ArrowLeft") showView(activeView - 1);
 });
 
 setInterval(resumeIfInterrupted, WATCHDOG_MS);
@@ -427,6 +561,7 @@ navigator.mediaDevices?.addEventListener("devicechange", () => setTimeout(resume
 
 tick();
 setInterval(tick, 1000);
+showView(0);
 load();
 setInterval(load, REFRESH_MS);
 </script>

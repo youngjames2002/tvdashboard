@@ -6,3 +6,6 @@ music/*
 sports.json
 sports.tmp
 sports.log
+lichess.json
+lichess.tmp
+lichess.log
